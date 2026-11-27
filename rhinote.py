@@ -32,6 +32,8 @@ import webbrowser
 from pathlib import Path
 from tkinter import filedialog, font, messagebox
 
+from storage import NoteStorage
+
 PRINT_AVAILABLE = True
 
 if platform.system() == 'Windows':
@@ -50,6 +52,7 @@ WRAP = tk.WORD  # can be tk.WORD, tk.CHAR, or tk.NONE
 APP_NAME = 'Rhinote'
 NOTE_LIST: list[TextWidgetContainer] = []
 REPO_URL = 'https://github.com/staceybellerose/rhinote'
+STORAGE = NoteStorage()
 
 
 class ContentPrinter:
@@ -124,12 +127,23 @@ class ContentPrinter:
 class TextWidgetContainer:
     '''A toplevel widget that contains a TextWidget.'''
 
-    def __init__(self, *args, **kwargs) -> None:
+    def __init__(self, note_id: int | None = None, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
+        self.note_id = note_id
         NOTE_LIST.append(self)
         self.init_window()
         bgcolor = COLORS[len(NOTE_LIST) % len(COLORS)]
-        self.text_widget = TextWidget(self, bg=bgcolor)
+        if self.note_id is not None:
+            record = STORAGE.get_note(self.note_id)
+            if record and record.color:
+                bgcolor = record.color
+        self.text_widget = TextWidget(self, bg=bgcolor, note_id=self.note_id)
+        if self.note_id is not None:
+            record = STORAGE.get_note(self.note_id)
+            if record and record.content:
+                self.text_widget.insert('1.0', record.content)
+                self.text_widget.original_content = record.content
+                self.text_widget.edit_modified(False)
         self.text_widget.focus_set()
         self.text_widget.pack(fill='both', expand=1)
         self.toplevel = self.text_widget.winfo_toplevel()
@@ -144,14 +158,20 @@ class TextWidgetContainer:
 
     def save_before_close(self):
         '''Save the note before closing this window.'''
-        if self.text_widget.edit_modified():
+        # Siempre persistir en la base de datos local SQLite antes de cerrar
+        if self.text_widget:
+            self.text_widget.persist_to_storage()
+
+        # Si el usuario abrió o guardó un archivo .txt externo y tiene cambios sin guardar
+        if self.text_widget.filename and self.text_widget.edit_modified():
             if messagebox.askyesno(
                 APP_NAME,
-                'Note has not been saved. Do you wish to save before closing?',
+                f'El archivo "{self.text_widget.filename}" tiene cambios sin guardar en disco. ¿Deseas guardarlo?',
                 parent=self
             ):
                 self.text_widget.save_file(None)
-        NOTE_LIST.remove(self)
+        if self in NOTE_LIST:
+            NOTE_LIST.remove(self)
         self.toplevel.destroy()
 
     def close(self, *_args):
@@ -208,8 +228,8 @@ class TextWidgetContainer:
 class RhinoteApp(TextWidgetContainer, tk.Tk):
     '''The main application, which contains a TextWidget.'''
 
-    def __init__(self) -> None:
-        super().__init__(className=APP_NAME)
+    def __init__(self, note_id: int | None = None) -> None:
+        super().__init__(note_id=note_id, className=APP_NAME)
         self.geometry(GEOMETRY)
         self.title(APP_NAME)
         self.iconphoto(
@@ -226,8 +246,8 @@ class RhinoteApp(TextWidgetContainer, tk.Tk):
 class Rhinote(TextWidgetContainer, tk.Toplevel):
     '''A Toplevel widget that contains a TextWidget.'''
 
-    def __init__(self) -> None:
-        super().__init__()
+    def __init__(self, note_id: int | None = None) -> None:
+        super().__init__(note_id=note_id)
         self.geometry(GEOMETRY)
         self.title(APP_NAME)
 
@@ -239,14 +259,17 @@ class Rhinote(TextWidgetContainer, tk.Toplevel):
 class TextWidget(tk.Text):
     '''Custom Text widget with editing commands.'''
 
-    def __init__(self, master, **kw):
+    def __init__(self, master, note_id: int | None = None, **kw):
         super().__init__(
             master, relief=tk.FLAT, wrap=WRAP, undo=True, maxundo=-1,
             selectbackground='#0080ff', selectforeground='#ffffff', **kw
         )
         self.container = master if isinstance(master, TextWidgetContainer) else None
+        self.note_id = note_id
         self.filename = ''
         self.original_content = ''
+        self.bg_color = kw.get('bg', '#f9f9a9')
+        self._save_timer: str | None = None
         self._filetypes = [
             ('Text/ASCII', '*.txt'),
             (f'{APP_NAME} files', '*.rhi'),
@@ -259,8 +282,31 @@ class TextWidget(tk.Text):
         self.bind('<Control-a>', self.select_all)
         self.bind('<Control-Shift-A>', self.select_none)
         self.bind('<Control-b>', self.browse_repo)
-        self.bind('<KeyRelease>', self.set_title, '+')
+        self.bind('<KeyRelease>', self.on_key_release, '+')
         self.create_menu()
+
+    def on_key_release(self, *_args):
+        '''Evento al presionar teclas: actualiza título y agenda guardado automático.'''
+        self.set_title()
+        self.schedule_autosave()
+
+    def schedule_autosave(self):
+        '''Agenda un guardado automático con debounce de 1 segundo.'''
+        if self._save_timer:
+            self.after_cancel(self._save_timer)
+        self._save_timer = self.after(1000, self.persist_to_storage)
+
+    def persist_to_storage(self):
+        '''Guarda el contenido actual en la base de datos local SQLite.'''
+        content = self.get('1.0', 'end-1c')
+        # Si la nota no tiene ID aún y contiene texto, la creamos
+        if self.note_id is None:
+            if content.strip():
+                self.note_id = STORAGE.create_note(content=content, color=self.bg_color)
+                if self.container:
+                    self.container.note_id = self.note_id
+        else:
+            STORAGE.update_note(self.note_id, content=content, color=self.bg_color)
 
     def create_menu(self):
         '''Create the right-click menu.'''
